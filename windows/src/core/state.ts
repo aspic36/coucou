@@ -65,6 +65,15 @@ export interface ChatMessage {
   content: string;
 }
 
+/** A message the model prepared; Rust sends it only after the user clicks Send. */
+export interface ChatAction {
+  id: string;
+  kind: "whatsapp" | "facebook" | "mail";
+  to: string;
+  subject?: string | null;
+  body: string;
+}
+
 export type PromptContext =
   | { kind: "window"; appName: string; title: string; url?: string }
   | { kind: "file"; name: string; path?: string };
@@ -110,6 +119,22 @@ export interface Settings {
   mainPill: string;
   /** "primary", "cursor", or `at:<x>,<y>` for one display (logical origin). */
   screen: string;
+  /** Island size, 1 = the Mac's size; 0.5 – 2 (Settings → General). */
+  islandScale: number;
+  /** "dark" or "light": the island's own theme. */
+  islandTheme: string;
+  /** Accent colour of the island's controls ("#RRGGBB"). */
+  islandAccent: string;
+  /** How opaque the island's surfaces are, 0.4 – 1. */
+  islandOpacity: number;
+  /** Named island sizes ("Compact" → 0.8), applied from Settings. */
+  islandSizeProfiles: Record<string, number>;
+  /** The calendar's secret ICS address, read for the agenda. Empty = none. */
+  calendarIcsUrl: string;
+  /** The city whose weather Mochi reports (Settings → Today). */
+  weatherCity: string;
+  weatherLat: number;
+  weatherLon: number;
   autostart: boolean;
   hooksInstalled: boolean;
   /** Claude model used by the chat. */
@@ -162,6 +187,12 @@ export interface Settings {
     onDesktop: boolean;
     spot: { x: number; y: number; space: string } | null;
   };
+  /** The five little Mochis walking over the desktop (Rust owns their window). */
+  miniMochis: {
+    enabled: boolean;
+    /** 0.6–1.4. */
+    size: number;
+  };
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -175,6 +206,15 @@ export const DEFAULT_SETTINGS: Settings = {
   ],
   mainPill: DEFAULT_MAIN_PILL,
   screen: "primary",
+  islandScale: 1,
+  islandTheme: "dark",
+  islandAccent: "#22d3ee",
+  islandOpacity: 1,
+  islandSizeProfiles: {},
+  calendarIcsUrl: "",
+  weatherCity: "Porto-Novo",
+  weatherLat: 6.4969,
+  weatherLon: 2.6283,
   autostart: false,
   hooksInstalled: false,
   model: "claude-opus-5",
@@ -190,6 +230,7 @@ export const DEFAULT_SETTINGS: Settings = {
   mochiOutfit: DEFAULT_OUTFIT,
   pillColors: {},
   language: "",
+  miniMochis: { enabled: true, size: 1 },
 };
 
 type Listener = () => void;
@@ -215,6 +256,8 @@ class AppState {
 
   isPinned = false;
   paused = false;
+  /** A browser demo mission is running: the island stays hidden and quiet. */
+  demoActive = false;
 
   uploadProgress = 0;
   uploadDuration = 2.4;
@@ -222,10 +265,16 @@ class AppState {
 
   promptContext: PromptContext | null = null;
   droppedFile: { name: string; path: string } | null = null;
+  /** A screenshot waiting to be sent with the next question. */
+  screenFile: { name: string; path: string } | null = null;
   noteMessage: string | null = null;
   searchResult: SearchResult | null = null;
   chatHistory: ChatMessage[] = [];
   pendingApproval: ApprovalInfo | null = null;
+  /** WhatsApp or Mail message waiting for a click before it is sent. */
+  chatAction: ChatAction | null = null;
+  /** The island stays open while a prepared message waits; this remembers why. */
+  private pinnedByChatAction = false;
   /** The pill that was in front when the card came up; it comes back after. */
   focusBeforeApproval: string | null = null;
 
@@ -256,6 +305,15 @@ class AppState {
 
   /** Outfit shown on Mochi while the pointer rests on a wardrobe button. */
   wardrobePreview: Outfit | null = null;
+
+  /**
+   * A context outfit Mochi wears for a while (announce.rs): only while the
+   * wardrobe setting is "auto". Expired entries are ignored and cleared.
+   */
+  contextOutfit: { name: Outfit; until: number } | null = null;
+
+  /** WhatsApp messages waiting on the bridge; shown as a badge on the island. */
+  whatsappUnread = 0;
 
   lastActivity = performance.now();
 
@@ -299,6 +357,25 @@ class AppState {
     this.focusId = id;
     this.showingPlanDetail = false;
     t.pillBadge = null;
+    this.notify();
+  }
+
+  /**
+   * A WhatsApp or Mail message was prepared: keep the island open until the
+   * user sends it or cancels. The model cannot dismiss it.
+   */
+  beginChatAction(action: ChatAction) {
+    if (!this.chatAction) this.pinnedByChatAction = !this.isPinned;
+    this.chatAction = action;
+    this.isPinned = true;
+    this.notify();
+  }
+
+  endChatAction(id?: string) {
+    if (id && this.chatAction?.id !== id) return;
+    this.chatAction = null;
+    if (this.pinnedByChatAction) this.isPinned = false;
+    this.pinnedByChatAction = false;
     this.notify();
   }
 
@@ -507,6 +584,7 @@ class AppState {
    */
   defaultView(): IslandViewName {
     if (this.pendingApproval) return this.pendingApproval.questions ? "question" : "approval";
+    if (this.chatAction) return "prompt";
     return this.tasks.length === 0 ? "empty" : "overview";
   }
 }

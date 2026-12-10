@@ -16,12 +16,13 @@ import { SPOTIFY_ID, islandDances } from "../core/spotify";
 import { BotEngine, hexToRGB } from "../mochi/engine";
 import { Greeting } from "../mochi/greeting";
 import { createMiniBot, pruneMiniBots, syncMiniBotStates, tickMiniBots } from "../mochi/minibots";
-import { SeasonCache, parseOutfit } from "../mochi/wardrobe";
+import { SeasonCache, parseOutfit, type Outfit } from "../mochi/wardrobe";
 import { UploadCanvas } from "../upload/canvas";
 import { USC, UploadSeq } from "../upload/sequence";
 import { closePlanCard, openPlanColor, planCardOpen } from "../views/usage";
 import { buildHeader, buildViews, type ViewActions, type ViewHost } from "../views/views";
 import { h } from "../views/dom";
+import { t } from "../i18n/i18n";
 import { IslandStateMachine } from "./fsm";
 import { refreshHookPills } from "./integrations";
 import { DesktopLink } from "./desktop";
@@ -53,6 +54,20 @@ const PRE_PROGRESS = USC.T_PROG_START - USC.T_DROP;
 
 const modeOrder = (m: IslandMode) => (m === "hidden" ? 0 : m === "compact" ? 1 : 2);
 
+/** The one island page instance; view code reaches it through this (chat.ts). */
+export let ISLAND: Island | null = null;
+
+/** What Rust announces over "mochi-say" (src-tauri/src/announce.rs). */
+export interface SayPayload {
+  text?: string;
+  emote?: string;
+  sound?: string;
+  reveal?: boolean;
+  outfit?: string;
+  outfitMs?: number;
+  whatsapp?: number;
+}
+
 export class Island {
   readonly fsm = new IslandStateMachine();
   /** Mochi on the desktop: his life cycle and the drag out of the island. */
@@ -69,6 +84,8 @@ export class Island {
   private miniGrid!: HTMLElement;
   private countdown!: HTMLElement;
   private wakeStrip!: HTMLElement;
+  private moveGrip!: HTMLElement;
+  private resizeGrip!: HTMLElement;
 
   private header!: ViewHost;
   private views!: Map<IslandViewName, ViewHost>;
@@ -90,6 +107,7 @@ export class Island {
   private lastFrame = 0;
   private dirty = true;
   private canvasPx = 0;
+  private canvasDpr = 0;
 
   // Rust starts the window at full size so the launch greeting has room.
   private collapsed = false;
@@ -120,16 +138,24 @@ export class Island {
   /** The next reveal from hidden makes no peek (music starting, as on macOS). */
   private silentReveal = false;
 
-  /** Drop sequence bookkeeping: last tick played, and whether the ✓ has fired. */
+  /** The drop sequence bookkeeping: last tick played, and whether the ✓ has fired. */
   private uploadTens = 0;
   private uploadDone = false;
 
+  /** Mochi's speech bubble (announce.rs). */
+  private bubbleEl!: HTMLElement;
+  private bubbleTimer: number | null = null;
+  /** A flood of WhatsApp messages must not keep the same bubble on screen. */
+  private lastWhatsAppBubble = Number.NEGATIVE_INFINITY;
+
   constructor(root: HTMLElement) {
+    ISLAND = this;
     this.root = root;
     this.desktop = new DesktopLink({
       reveal: () => this.reveal(),
       wardrobeFromDesktop: () => this.wardrobeFromDesktop(),
       dizzyFromDesktop: () => this.handleDizzy(),
+      openChatFromDesktop: () => this.alert("prompt"),
     });
     this.build();
     this.wireFsm();
@@ -270,6 +296,9 @@ export class Island {
     this.greetingCanvas = h("canvas", { id: "greeting-canvas" });
     this.miniGrid = h("div", { id: "mini-grid" });
     this.countdown = h("div", { id: "countdown" });
+    this.moveGrip = h("div", { id: "move-grip", title: t("Move island") });
+    this.resizeGrip = h("div", { id: "resize-grip", title: t("Resize island") });
+    this.bubbleEl = h("div", { id: "mochi-bubble" });
 
     this.header = buildHeader(actions);
     this.views = buildViews(actions, () => this.animateGeometry(false));
@@ -304,6 +333,8 @@ export class Island {
       this.botCanvas,
       this.miniGrid,
       this.countdown,
+      this.moveGrip,
+      this.resizeGrip,
     );
 
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -312,7 +343,7 @@ export class Island {
     this.greetingCanvas.style.width = `${EXPANDED_W}px`;
     this.greetingCanvas.style.height = "150px";
 
-    this.root.append(this.wakeStrip, this.islandEl);
+    this.root.append(this.wakeStrip, this.islandEl, this.bubbleEl);
     this.applyGeometry();
   }
 
@@ -433,11 +464,39 @@ export class Island {
     this.fsm.forcePetit();
   }
 
+  /**
+   * Demo silence, driven by Rust over "demo-mode" (tools.rs demo tool): while
+   * a browser mission runs, Mochi stays hidden so the app under demonstration
+   * keeps the whole screen. Alerts are not dropped — a card waiting for an
+   * answer re-opens the island when the mission ends.
+   */
+  setDemoActive(on: boolean) {
+    State.demoActive = on;
+    this.fsm.quiet = on;
+    if (on) {
+      this.bubbleEl.classList.remove("on");
+      this.fsm.forceHidden();
+    } else if (State.chatAction) {
+      this.alert("prompt");
+    } else if (State.pendingApproval) {
+      const req = State.pendingApproval;
+      this.alert(req.questions ? "question" : "approval");
+    }
+    State.notify();
+  }
+
   /** Alert from the hook server: open on this view. Pinned alerts never auto-close. */
   alert(view: IslandViewName) {
+    if (State.demoActive) return;
     this.fsm.pinned = State.isPinned;
     this.fsm.forceHome();
     this.expand(view);
+    // The chat is opened by a shortcut as often as by a view change: when it is
+    // already the view, syncView sees nothing and would leave the field dead.
+    if (view === "prompt") {
+      this.takeKeyboard();
+      window.setTimeout(() => this.views.get("prompt")?.focus?.(), 120);
+    }
   }
 
   reveal() {
@@ -494,6 +553,65 @@ export class Island {
   emote(name: BotEmoteName) {
     this.engine.triggerEmote(name);
     this.ensureRunning();
+  }
+
+  // ── Announcements from Rust (announce.rs) ───────────────────────────────────
+
+  /**
+   * One announcement: the bubble, a reaction, a sound, a context outfit, the
+   * badge — each part is optional, the island shows what came.
+   */
+  onSay(s: SayPayload) {
+    void Bridge.log(`mochi-say: ${JSON.stringify(s).slice(0, 160)}`);
+    if (typeof s.whatsapp === "number") {
+      State.whatsappUnread = s.whatsapp;
+      State.notify();
+    }
+    if (s.outfit && typeof s.outfitMs === "number") {
+      State.contextOutfit = { name: s.outfit as Outfit, until: performance.now() + s.outfitMs };
+      State.notify();
+    }
+    // Demo silence: the badge above still counts, but nothing pops over the
+    // app being demonstrated (emote, sound, bubble all wait for the end).
+    if (State.demoActive) return;
+    // The WhatsApp watch fires every ten seconds while messages arrive: one
+    // bubble a minute is enough, the badge still counts everything.
+    const whatsapp = typeof s.whatsapp === "number" && !!s.text?.startsWith("📱");
+    const throttled = whatsapp && performance.now() - this.lastWhatsAppBubble < 60_000;
+    if (s.emote && !throttled) this.emote(s.emote as BotEmoteName);
+    if (s.sound && !throttled) Sound.play(s.sound);
+    if (!s.text || State.paused || throttled) return;
+    if (whatsapp) this.lastWhatsAppBubble = performance.now();
+    if (State.mode === "hidden") {
+      // Only what matters interrupts: the rest waits for the next open.
+      if (!s.reveal) return;
+      this.reveal();
+      window.setTimeout(() => this.showBubble(s.text!, whatsapp ? 5000 : undefined), 350);
+    } else {
+      this.showBubble(s.text, whatsapp ? 5000 : undefined);
+    }
+  }
+
+  private showBubble(text: string, ttlMs?: number) {
+    this.bubbleEl.textContent = text;
+    this.bubbleEl.classList.add("on");
+    this.placeBubble();
+    if (this.bubbleTimer != null) window.clearTimeout(this.bubbleTimer);
+    this.bubbleTimer = window.setTimeout(
+      () => {
+        this.bubbleTimer = null;
+        this.bubbleEl.classList.remove("on");
+      },
+      ttlMs ?? 7000 + Math.min(4000, text.length * 30),
+    );
+    this.ensureRunning();
+  }
+
+  /** The bubble hangs under Mochi and follows the island as it moves. */
+  private placeBubble() {
+    const rect = this.islandRect();
+    this.bubbleEl.style.left = `${rect.x + this.botCx.value}px`;
+    this.bubbleEl.style.top = `${rect.h + 10}px`;
   }
 
   /** Ctrl+P: keep the open island from folding away, or let it fold again. */
@@ -582,6 +700,7 @@ export class Island {
   private swallow(path: string) {
     const name = path.split(/[\\/]/).pop() || "file";
     State.droppedFile = { name, path };
+    State.screenFile = null;
     State.promptContext = { kind: "file", name, path };
     State.chatHistory = [];
     void Bridge.chatReset();
@@ -621,6 +740,7 @@ export class Island {
   /** "Cancel" on the dropped file: forget it, so the chat does not pick it up. */
   private discardDrop() {
     State.droppedFile = null;
+    State.screenFile = null;
     State.promptContext = null;
     this.setView(State.defaultView());
   }
@@ -685,12 +805,16 @@ export class Island {
     this.islandEl.style.height = `${hh}px`;
     this.islandEl.style.borderRadius = `0 0 ${r}px ${r}px`;
     this.islandEl.style.transform = `translateX(-50%)`;
+    const grips = State.mode === "expanded" ? "flex" : "none";
+    this.moveGrip.style.display = grips;
+    this.resizeGrip.style.display = grips;
     // These follow the island as it resizes, so they belong here rather than in
     // the state-driven DOM sync.
     this.miniGrid.style.left = `${w - 40 - 14.5}px`;
     this.miniGrid.style.top = `${hh / 2 - 14.5}px`;
     this.greetingCanvas.style.left = `${(w - EXPANDED_W) / 2}px`;
     this.uploadCanvas.el.style.left = `${(w - EXPANDED_W) / 2}px`;
+    if (this.bubbleEl.classList.contains("on")) this.placeBubble();
 
     const viewportW = window.innerWidth > 0 ? window.innerWidth : PANEL_W;
     const rect = { x: (viewportW - w) / 2, y: 0, w, h: hh };
@@ -745,6 +869,21 @@ export class Island {
   // ── Input ───────────────────────────────────────────────────────────────────
 
   private wireInput() {
+    this.moveGrip.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      Sound.resume();
+      void Bridge.beginIslandMove();
+    });
+    this.resizeGrip.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      Sound.resume();
+      void Bridge.beginIslandResize();
+    });
+
     // The wake strip is the only thing the OS can hit while the island is hidden.
     this.wakeStrip.addEventListener("mouseenter", () => {
       Sound.resume();
@@ -756,6 +895,14 @@ export class Island {
       State.lastActivity = performance.now();
       // A click makes a hover-opened island an ordinary open one.
       this.fsm.userInteracted();
+      // Alt+drag moves the island itself. The window manager takes the move
+      // from here; Rust remembers the spot when it settles.
+      if (e.button === 0 && e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        void Bridge.startIslandDrag();
+        return;
+      }
       // A press on Mochi may become a drag out to the desktop.
       if (e.button === 0 && this.isBotHit(e.clientX, e.clientY)) {
         this.botPress = { x: e.clientX, y: e.clientY };
@@ -768,12 +915,14 @@ export class Island {
       }
       if (State.mode !== "expanded") {
         this.fsm.click();
-        return;
-      }
-      if (this.isBotHit(e.clientX, e.clientY)) {
+      } else if (this.isBotHit(e.clientX, e.clientY)) {
         this.cancelBotHover();
         this.engine.slap();
       }
+      // A click inside the chat is a user gesture: take the keyboard for it.
+      window.setTimeout(() => {
+        if (State.view === "prompt") this.takeKeyboard();
+      }, 0);
     });
 
     // No browser menu over Mochi: his right-click is the wardrobe. Everywhere
@@ -781,6 +930,10 @@ export class Island {
     this.islandEl.addEventListener("contextmenu", (e) => {
       if (this.isBotHit(e.clientX, e.clientY)) e.preventDefault();
     });
+
+    // Diagnostics: does the OS window ever take the keyboard?
+    window.addEventListener("focus", () => void Bridge.log("window focus"));
+    window.addEventListener("blur", () => void Bridge.log("window blur"));
 
     // Dragging Mochi out of the island puts him on the desktop.
     window.addEventListener("mousemove", (e) => {
@@ -1074,8 +1227,9 @@ export class Island {
     const hCss = w + BOT_OVERHANG;
     const wCss = w + BOT_SIDE * 2;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    if (this.canvasPx !== w) {
+    if (this.canvasPx !== w || this.canvasDpr !== dpr) {
       this.canvasPx = w;
+      this.canvasDpr = dpr;
       this.botCanvas.width = Math.round(wCss * dpr);
       this.botCanvas.height = Math.round(hCss * dpr);
       this.botCanvas.style.width = `${wCss}px`;
@@ -1113,7 +1267,14 @@ export class Island {
     const inWardrobe = State.mode === "expanded" && State.view === "wardrobe";
     const mainFocused = State.focusId == null || State.focusId === State.mainPillId;
     const showOutfit = mainFocused || State.mode !== "expanded" || inWardrobe;
-    const outfit = State.wardrobePreview ?? this.seasons.get(parseOutfit(State.settings.mochiOutfit));
+    // Announcements wear a context outfit for a while (announce.rs), and the
+    // night has one of its own: only when the wardrobe setting is "auto".
+    const base = parseOutfit(State.settings.mochiOutfit);
+    if (State.contextOutfit && performance.now() >= State.contextOutfit.until) State.contextOutfit = null;
+    const hour = new Date().getHours();
+    const automatic =
+      State.contextOutfit?.name ?? ((hour >= 22 || hour < 7 ? "beanie" : this.seasons.get("auto")) as Outfit);
+    const outfit = State.wardrobePreview ?? (base === "auto" ? automatic : this.seasons.get(base));
     this.engine.setOutfit(showOutfit ? outfit : "none", !inWardrobe);
     // Dances while music plays: always in the compact island, expanded only on
     // the music pill's card (BotCanvasView, macOS). Asked every frame.
@@ -1131,7 +1292,26 @@ export class Island {
     ctx.save();
     this.engine.applyDance(ctx, w, hCss);
     this.engine.draw(ctx, w, hCss);
+    if (State.whatsappUnread > 0) this.drawWhatsDot(ctx, w, hCss);
     ctx.restore();
+  }
+
+  /** The green dot on Mochi's head while WhatsApp messages are waiting. */
+  private drawWhatsDot(ctx: CanvasRenderingContext2D, w: number, hCss: number) {
+    if (this.engine.morph > 0.25) return;
+    const R = w * 0.3;
+    const ry = R * 0.88;
+    const x = w / 2 + this.engine.ox * R;
+    const y = hCss / 2 + BOT_OVERHANG / 2 + this.engine.oy * R + R * 0.06 - ry - R * 0.34;
+    const r = Math.max(3.5, R * 0.26);
+    ctx.beginPath();
+    ctx.arc(x, y, r + 1.6, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(255,255,255,0.95)";
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = "#25d366";
+    ctx.fill();
   }
 
   /** BotCanvasView.lookX / lookY — tanh of the distance to the bot. */
@@ -1187,15 +1367,20 @@ export class Island {
       if (on) view.sync();
     }
 
-    // The chat is the only view with a text field, so it is the only time the
-    // island is allowed to take keyboard focus.
+    // Chat, history and the palette take typed input: only they are allowed to
+    // take keyboard focus, and leaving them hands it back.
+    const KEYBOARD_VIEWS: ReadonlySet<IslandViewName> = new Set(["prompt", "history", "palette"]);
     if (this.lastSyncedView !== State.view) {
-      const wasChat = this.lastSyncedView === "prompt";
-      this.lastSyncedView = State.view;
-      if (State.view === "prompt") {
+      const hadKeys = this.lastSyncedView != null && KEYBOARD_VIEWS.has(this.lastSyncedView);
+      const wantsKeys = KEYBOARD_VIEWS.has(State.view);
+      const view = State.view;
+      this.lastSyncedView = view;
+      if (wantsKeys) {
         void Bridge.focusWindow(true);
-        window.setTimeout(() => this.views.get("prompt")?.focus?.(), 120);
-      } else if (wasChat) {
+        window.setTimeout(() => {
+          if (State.view === view) this.views.get(view)?.focus?.();
+        }, 120);
+      } else if (hadKeys) {
         void Bridge.focusWindow(false);
       }
     }
@@ -1226,6 +1411,28 @@ export class Island {
     Sound.setVolume(State.settings.soundVolume);
     this.fsm.homeToPetitDelay = State.settings.autoCloseInterval;
     this.fsm.openOnHover = State.settings.openOnHover;
+
+    const root = document.documentElement;
+    const theme = State.settings.islandTheme === "light" ? "light" : "dark";
+    root.dataset.theme = theme;
+    const accent = /^#[0-9a-f]{6}$/i.test(State.settings.islandAccent)
+      ? State.settings.islandAccent
+      : "#22d3ee";
+    const [r, g, b] = hexToRGB(accent);
+    root.style.setProperty("--cyan", accent);
+    // Cyan is bright by default: on the light island, text and links take a
+    // darker mix of the same hue so they stay readable.
+    const ink = theme === "light" ? 0.72 : 1;
+    root.style.setProperty(
+      "--cyan-text",
+      `rgb(${Math.round(r * 255 * ink)}, ${Math.round(g * 255 * ink)}, ${Math.round(b * 255 * ink)})`,
+    );
+    root.style.setProperty(
+      "--cyan-soft",
+      `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, 0.16)`,
+    );
+    const alpha = clamp(State.settings.islandOpacity, 0.4, 1);
+    root.style.setProperty("--island-alpha", String(alpha));
     State.notify();
   }
 

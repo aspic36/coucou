@@ -30,6 +30,12 @@ export class IslandStateMachine {
   /** An alert waiting for an answer stays open, even when the mouse leaves. */
   pinned = false;
   /**
+   * Demo silence (browser missions): programmatic reveals and alerts stay
+   * quiet so the island never covers the app under demonstration. Explicit
+   * hover/click from the user still opens it — that is intent, not noise.
+   */
+  quiet = false;
+  /**
    * Hovering opens the island all the way instead of peeking (Settings →
    * General → Open on hover, off by default), as IslandStateMachine.openOnHover.
    */
@@ -117,6 +123,7 @@ export class IslandStateMachine {
 
   /** Non-alert work event: show compact from hidden. */
   reveal() {
+    if (this.quiet) return;
     if (this.state !== "hidden") return;
     this.cancelTimers();
     this.transition("petit");
@@ -136,6 +143,7 @@ export class IslandStateMachine {
 
   /** Alert or explicit request: open straight to expanded. */
   forceHome() {
+    if (this.quiet) return;
     this.byHover = false;
     this.cancelTimers();
     this.transition("home");

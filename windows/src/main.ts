@@ -3,8 +3,8 @@
 import "./style.css";
 import { Bridge, IS_TAURI, onEvent } from "./core/bridge";
 import { Sound } from "./core/sound";
-import { State, type Settings } from "./core/state";
-import { Island } from "./island/island";
+import { State, type ChatAction, type Settings } from "./core/state";
+import { Island, type SayPayload } from "./island/island";
 import { registerHookHandlers } from "./island/hooks";
 import { registerPhoneLink } from "./island/phone-link";
 import { registerIntegrationHandlers, refreshConfigured } from "./island/integrations";
@@ -12,6 +12,7 @@ import { registerShortcutHandlers } from "./island/shortcuts";
 import { registerVoiceHandlers } from "./island/voice";
 import { applySpotify, registerSpotifyHandlers } from "./island/spotify";
 import { SPOTIFY_ID } from "./core/spotify";
+import { applyWhatsAppTranscript } from "./core/whatsapp";
 import { Recap } from "./recap/recap";
 import { onLanguageChange, resolveLanguage, setLanguage, systemLanguages } from "./i18n/i18n";
 
@@ -135,6 +136,21 @@ async function main() {
     void refreshConfigured();
   });
 
+  // A WhatsApp or Mail message is ready: show it, and wait for the user's click.
+  await onEvent<ChatAction>("chat-action", (action) => {
+    State.beginChatAction(action);
+    setPaused(false);
+    island.alert("prompt");
+  });
+  // Mochi's announcements from Rust (announce.rs): bubble, reaction, badge.
+  await onEvent<SayPayload>("mochi-say", (s) => island.onSay(s));
+  // A browser demo mission starts/ends (tools.rs demo tool): silence the island.
+  await onEvent<{ active: boolean }>("demo-mode", (p) => island.setDemoActive(p.active));
+  // A voice note was read by the local model (src-tauri/src/whatsapp.rs).
+  await onEvent<{ id: string; text: string }>("whatsapp-transcript", (p) =>
+    applyWhatsAppTranscript(p.id, p.text),
+  );
+
   registerHookHandlers(island);
   registerPhoneLink(island);
   registerIntegrationHandlers(island);
@@ -153,6 +169,11 @@ async function main() {
   await onEvent<null>("recap-check", checkRecap);
 
   island.launch();
+  void Bridge.chatActionPending().then((action) => {
+    if (!action) return;
+    State.beginChatAction(action);
+    island.alert("prompt");
+  });
 
   // In a plain browser there is no wake strip behind the cursor: make the whole
   // page wake the island so the visuals can be checked with `npm run dev`.

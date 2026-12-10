@@ -377,3 +377,29 @@ test("open on hover: an island opened by an alert keeps the normal delay", () =>
   seconds(2);
   assert.equal(fsm.state, "petit");
 });
+
+// ── Demo silence (browser missions) ─────────────────────────────────────────
+
+test("quiet mode: reveals and forced opens stay silent, hover still opens", () => {
+  fsm.quiet = true;
+  fsm.reveal();
+  assert.equal(fsm.state, "hidden");
+  fsm.forceHome();
+  assert.equal(fsm.state, "hidden");
+  assert.deepEqual(transitions, []);
+  // Explicit user hover is intent, not noise: it still peeks.
+  fsm.mouseEntered();
+  assert.equal(fsm.state, "petit");
+  // Silence lifted: the usual programmatic opens work again.
+  fsm.quiet = false;
+  fsm.forceHome();
+  assert.equal(fsm.state, "home");
+});
+
+test("quiet mode: forceHidden still hides from any state", () => {
+  fsm.forceHome();
+  fsm.quiet = true;
+  fsm.forceHidden();
+  assert.equal(fsm.state, "hidden");
+  assert.deepEqual(transitions, ["hidden>home", "home>hidden"]);
+});
