@@ -283,7 +283,7 @@ pub fn schemas() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "project_dir": { "type": "string", "description": "Absolute path of the project root, e.g. /home/user/Ixoria Labs/ixoschool." },
+                        "project_dir": { "type": "string", "description": "Project root path: absolute, ~/… or relative to the home directory (a wrong username prefix is corrected automatically). E.g. ~/Ixoria Labs/ixoschool." },
                         "mission": { "type": "string", "description": "The demo journey to perform, in the user's words: pages to visit, account role to use, data to create. Read-only unless the user asked for creation." },
                         "model": { "type": "string", "description": "Optional local OpenCode model id, e.g. opencode/big-pickle (default) or opencode/nemotron-3.5-lightning-free." }
                     },
@@ -383,18 +383,87 @@ struct DemoOutcome {
     output: String,
 }
 
+fn demo_home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+}
+
+/// Resolve a user-supplied project path against the real home directory:
+/// "~/…" expands, a wrong "/home/<other-user>/…" prefix is corrected to the
+/// real home, and a relative path is tried under home first. The error names
+/// the home directory so the calling model can retry instead of guessing
+/// usernames (/home/user/…, /Users/saj/…).
+fn resolve_project_dir(raw: &str, home: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("demo needs a project_dir (path of the project root, ~/… works).".to_string());
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if !home.as_os_str().is_empty() {
+            candidates.push(home.join(rest));
+        }
+    } else if raw == "~" {
+        if !home.as_os_str().is_empty() {
+            candidates.push(home.to_path_buf());
+        }
+    } else {
+        let path = std::path::PathBuf::from(raw);
+        if path.is_absolute() {
+            candidates.push(path.clone());
+            let segments: Vec<String> = path
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            if segments.len() >= 3
+                && (segments[0] == "home" || segments[0] == "Users")
+                && !home.as_os_str().is_empty()
+            {
+                let mut corrected = home.to_path_buf();
+                for seg in &segments[2..] {
+                    corrected.push(seg);
+                }
+                candidates.push(corrected);
+            }
+        } else {
+            if !home.as_os_str().is_empty() {
+                candidates.push(home.join(raw));
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join(raw));
+            }
+        }
+    }
+    for candidate in &candidates {
+        if candidate.is_dir() {
+            return Ok(candidate.clone());
+        }
+    }
+    let tried = candidates
+        .iter()
+        .map(|c| c.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "project_dir not found: {raw} (tried: {tried}). The home directory is {}. Retry with ~/… or an absolute path under it.",
+        home.display()
+    ))
+}
+
 fn validate_demo_request(input: &Value) -> Result<DemoRequest, String> {
-    let dir_raw = input["project_dir"].as_str().unwrap_or("").trim();
-    if dir_raw.is_empty() {
-        return Err("demo needs a project_dir (absolute path of the project root).".to_string());
-    }
-    let project_dir = std::path::PathBuf::from(dir_raw);
-    if !project_dir.is_absolute() {
-        return Err(format!("project_dir must be an absolute path: {dir_raw}"));
-    }
-    if !project_dir.is_dir() {
-        return Err(format!("project_dir is not an existing directory: {dir_raw}"));
-    }
+    validate_demo_request_with_home(input, &demo_home_dir())
+}
+
+fn validate_demo_request_with_home(
+    input: &Value,
+    home: &std::path::Path,
+) -> Result<DemoRequest, String> {
+    let dir_raw = input["project_dir"].as_str().unwrap_or("");
+    let project_dir = resolve_project_dir(dir_raw, home)?;
     let mission = input["mission"].as_str().unwrap_or("").trim().to_string();
     if mission.is_empty() {
         return Err("demo needs a mission describing the journey to demonstrate.".to_string());
@@ -1851,6 +1920,37 @@ mod tests {
             "project_dir": dir, "mission": "x", "model": "opencode/big pickle; rm -rf /"
         }))
         .is_err());
+    }
+
+    #[test]
+    fn demo_project_dir_resolution() {
+        let base = std::env::temp_dir().join(format!("coucou-demo-home-{}", std::process::id()));
+        let proj = base.join("Ixoria Labs").join("ixoschool");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // "~/…" expands against the given home.
+        assert_eq!(
+            resolve_project_dir("~/Ixoria Labs/ixoschool", &base).unwrap(),
+            proj
+        );
+        // A wrong username prefix is corrected to the real home.
+        assert_eq!(
+            resolve_project_dir("/home/saj/Ixoria Labs/ixoschool", &base).unwrap(),
+            proj
+        );
+        assert_eq!(
+            resolve_project_dir("/Users/user/Ixoria Labs/ixoschool", &base).unwrap(),
+            proj
+        );
+        // A relative path resolves under home.
+        assert_eq!(resolve_project_dir("Ixoria Labs/ixoschool", &base).unwrap(), proj);
+
+        // Unknown paths fail with a hint naming the home directory.
+        let err = resolve_project_dir("/home/saj/nope/nada", &base).unwrap_err();
+        assert!(err.contains("The home directory is"), "{err}");
+        assert!(err.contains(&base.display().to_string()), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
