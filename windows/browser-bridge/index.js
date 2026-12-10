@@ -386,6 +386,12 @@ async function readText(maxChars) {
         type: el.type || el.tagName.toLowerCase(),
         placeholder: (el.placeholder || "").slice(0, 60),
         label,
+        options: el.tagName === "SELECT"
+          ? Array.from(el.options).slice(0, 20).map((o) => ({
+              label: String(o.textContent || "").trim().slice(0, 60),
+              value: o.value,
+            }))
+          : undefined,
         value: el.type === "password" ? "***" : String(el.value || "").slice(0, 60),
       };
     });
@@ -492,6 +498,30 @@ async function fill(action) {
     const spec = ${JSON.stringify(spec)};
     const el = coucouFindField(spec);
     if (!el) return { found: false };
+    if (el.tagName === "SELECT") {
+      const want = ${JSON.stringify(text)};
+      const normOpt = (s) => String(s || "").trim().replace(/\\s+/g, " ").toLowerCase();
+      const opts = Array.from(el.options);
+      const opt =
+        opts.find((o) => normOpt(o.textContent) === normOpt(want)) ||
+        opts.find((o) => o.value === want) ||
+        opts.find((o) => normOpt(o.textContent).includes(normOpt(want))) ||
+        null;
+      if (!opt) return { found: true, tag: "select", name: el.name || "", value: el.value, matches: false };
+      el.scrollIntoView({ block: "center" });
+      el.focus();
+      el.value = opt.value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return {
+        found: true,
+        tag: "select",
+        name: el.name || "",
+        type: "select-one",
+        value: String(opt.textContent || "").trim().slice(0, 80),
+        matches: el.value === opt.value,
+      };
+    }
     el.scrollIntoView({ block: "center" });
     el.focus();
     document.execCommand("selectAll", false, null);
@@ -535,7 +565,8 @@ async function waitFor(action) {
     try {
       let ok = false;
       if (action.text) {
-        ok = await evaluate(`(document.body ? document.body.innerText : "").includes(${JSON.stringify(String(action.text))})`);
+        const needle = JSON.stringify(String(action.text));
+        ok = await evaluate(`Boolean((document.body && document.body.innerText.includes(${needle})) || document.title.includes(${needle}))`);
       } else if (action.selector) {
         ok = await evaluate(`Boolean(document.querySelector(${JSON.stringify(String(action.selector))}))`);
       } else if (action.expression) {

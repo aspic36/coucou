@@ -153,6 +153,7 @@ const TOOLS = [
     name: "browser_fill",
     description:
       "Fill a form field identified by CSS selector, input name, or visible label, then verify the value stuck. " +
+      "Selects (<select>) are supported by option label or value — read_text lists their options. " +
       "Password values are never echoed back. Set submit=true to submit the enclosing form (button click if present). " +
       "Only fill local demo accounts; never enter real credentials.",
     inputSchema: {
