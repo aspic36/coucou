@@ -1,0 +1,15 @@
+[Unit]
+Description=Pont navigateur Firefox visible de Coucou (démos)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/node /home/aspickiller/.local/share/coucou/browser-bridge/index.js
+WorkingDirectory=/home/aspickiller/.local/share/coucou/browser-bridge
+UMask=0077
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

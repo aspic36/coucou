@@ -1,0 +1,13 @@
+{
+  "name": "browser-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local visible-Firefox bridge for Coucou demo missions (WebDriver BiDi)",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js"
+  },
+  "license": "UNLICENSED",
+  "type": "commonjs"
+}
