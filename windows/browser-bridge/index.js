@@ -29,6 +29,9 @@ const DEBUG_PORT = Number(process.env.COUCOU_BROWSER_DEBUG_PORT || 9335);
 const BROWSER = process.env.COUCOU_BROWSER_BIN || "/usr/bin/firefox";
 const PROFILE_NAME = process.env.COUCOU_BROWSER_PROFILE || "coucou-browser";
 const HEADLESS = process.env.COUCOU_BROWSER_HEADLESS === "1";
+// Minimum dwell between visible actions (navigate/click/fill) so the user
+// can actually watch each demo step instead of steps blinking past.
+const MIN_PAUSE_MS = Math.max(0, Number(process.env.COUCOU_BROWSER_MIN_PAUSE_MS || 5000));
 const MAX_BODY = 1024 * 1024;
 const DEFAULT_MAX_CHARS = 6000;
 
@@ -126,6 +129,17 @@ let pending = new Map();
 let stopping = false;
 let launchQueue = Promise.resolve();
 let lastError = null;
+let lastActionAt = 0;
+
+async function pace() {
+  if (!lastActionAt || MIN_PAUSE_MS === 0) return;
+  const wait = MIN_PAUSE_MS - (Date.now() - lastActionAt);
+  if (wait > 0) await sleep(wait);
+}
+
+function markAction() {
+  lastActionAt = Date.now();
+}
 
 function queueLaunch(task) {
   const run = launchQueue.then(task, task);
@@ -352,6 +366,7 @@ async function ensureBrowser() {
 
 async function navigate(urlString) {
   const url = assertAllowedUrl(urlString);
+  await pace();
   await ensureBrowser();
   if (!context) await chooseContext();
   const result = await send("browsingContext.navigate", {
@@ -361,6 +376,7 @@ async function navigate(urlString) {
   });
   if (result?.error) throw new Error(result.error);
   await sleep(1200);
+  markAction();
   return currentPage();
 }
 
@@ -458,6 +474,7 @@ function coucouFindField(spec) {
 `;
 
 async function click(action) {
+  await pace();
   await ensureBrowser();
   const selector = action.selector ? String(action.selector) : "";
   const text = action.text ? String(action.text) : "";
@@ -480,11 +497,13 @@ async function click(action) {
     throw new Error(result?.error || `No clickable element matching ${JSON.stringify({ text, selector })}`);
   }
   await sleep(1200);
+  markAction();
   const page = await currentPage().catch(() => ({}));
   return { ok: true, clicked: result, page };
 }
 
 async function fill(action) {
+  await pace();
   await ensureBrowser();
   const spec = {
     selector: action.selector ? String(action.selector) : "",
@@ -552,6 +571,7 @@ async function fill(action) {
     })()`).then((v) => Boolean(v)).catch(() => false);
     await sleep(1500);
   }
+  markAction();
   const page = await currentPage().catch(() => ({}));
   return { ok: true, filled: result, submitted, page };
 }
