@@ -475,6 +475,8 @@ fn validate_demo_request_with_home(
     let model = match model {
         None => DEMO_DEFAULT_MODEL.to_string(),
         Some(m) => {
+            // A bare name ("big-pickle") means the local "opencode/…" id.
+            let m = if m.contains('/') { m.to_string() } else { format!("opencode/{m}") };
             let rest = m.strip_prefix("opencode/").unwrap_or("");
             let valid = !rest.is_empty()
                 && m.chars()
@@ -484,7 +486,7 @@ fn validate_demo_request_with_home(
                     "model must be a local OpenCode id like opencode/big-pickle, got: {m}"
                 ));
             }
-            m.to_string()
+            m
         }
     };
     Ok(DemoRequest {
@@ -1895,6 +1897,13 @@ mod tests {
         }))
         .expect("named model");
         assert_eq!(named.model, "opencode/nemotron-3.5-lightning-free");
+
+        // A bare model name gets the local "opencode/" prefix.
+        let bare = validate_demo_request(&json!({
+            "project_dir": dir, "mission": "x", "model": "big-pickle"
+        }))
+        .expect("bare model name");
+        assert_eq!(bare.model, "opencode/big-pickle");
 
         assert!(validate_demo_request(&json!({
             "project_dir": "relative/path", "mission": "x"
