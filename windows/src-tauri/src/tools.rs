@@ -283,7 +283,7 @@ pub fn schemas() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "project_dir": { "type": "string", "description": "Project root path: absolute, ~/… or relative to the home directory (a wrong username prefix is corrected automatically). E.g. ~/Ixoria Labs/ixoschool." },
+                        "project_dir": { "type": "string", "description": "Project root path: absolute, ~/… or relative to the home directory (a wrong username prefix is corrected automatically). Use exactly the path the user gave; never substitute another project folder. E.g. ~/Ixoria Labs/ixoschool." },
                         "mission": { "type": "string", "description": "The demo journey to perform, in the user's words: pages to visit, account role to use, data to create. Read-only unless the user asked for creation." },
                         "model": { "type": "string", "description": "Optional local OpenCode model id, e.g. opencode/big-pickle (default) or opencode/nemotron-3.5-lightning-free." }
                     },
@@ -546,6 +546,23 @@ fn emit_demo_mode(app: &AppHandle, active: bool) {
     let _ = app.emit("demo-mode", json!({ "active": active }));
 }
 
+fn demo_args(request: &DemoRequest) -> Vec<String> {
+    // --dir forces the session root to the validated project even when the
+    // CLI attaches to a server started from another directory: without it
+    // the session can land in the Coucou build folder, every project read
+    // is rejected as external_directory, and no browser ever opens.
+    vec![
+        "run".to_string(),
+        "--agent".to_string(),
+        "demo".to_string(),
+        "--model".to_string(),
+        request.model.clone(),
+        "--dir".to_string(),
+        request.project_dir.to_string_lossy().into_owned(),
+        request.mission.clone(),
+    ]
+}
+
 fn run_demo_process(bin: &str, request: &DemoRequest) -> DemoOutcome {
     use std::io::Read as _;
 
@@ -573,14 +590,7 @@ fn run_demo_process(bin: &str, request: &DemoRequest) -> DemoOutcome {
 
     let mut command = std::process::Command::new(bin);
     command
-        .args([
-            "run",
-            "--agent",
-            "demo",
-            "--model",
-            request.model.as_str(),
-            request.mission.as_str(),
-        ])
+        .args(demo_args(request))
         .current_dir(&request.project_dir)
         .stdout(std::process::Stdio::from(out_file))
         .stderr(std::process::Stdio::from(err_file));
@@ -1960,6 +1970,21 @@ mod tests {
         assert!(err.contains(&base.display().to_string()), "{err}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn demo_args_force_the_project_dir() {
+        let request = DemoRequest {
+            project_dir: std::path::PathBuf::from("/tmp/some project"),
+            mission: "parcours censeur".to_string(),
+            model: "opencode/big-pickle".to_string(),
+        };
+        let args = demo_args(&request);
+        assert_eq!(args[0], "run");
+        let dir_pos = args.iter().position(|a| a == "--dir").expect("--dir forced");
+        assert_eq!(args[dir_pos + 1], "/tmp/some project");
+        assert!(args.iter().any(|a| a == "--agent"));
+        assert_eq!(args.last().unwrap(), "parcours censeur");
     }
 
     #[test]
