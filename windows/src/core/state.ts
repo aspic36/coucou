@@ -258,6 +258,8 @@ class AppState {
   paused = false;
   /** A browser demo mission is running: the island stays hidden and quiet. */
   demoActive = false;
+  /** The palette asked the chat view to open its direct-demo panel. */
+  demoPanelOpen = false;
 
   uploadProgress = 0;
   uploadDuration = 2.4;

@@ -648,7 +648,12 @@ fn run_demo_process(bin: &str, request: &DemoRequest) -> DemoOutcome {
     }
 }
 
-fn format_demo_output(outcome: DemoOutcome, model: &str, dir_label: &str) -> (String, bool) {
+fn format_demo_output(
+    outcome: DemoOutcome,
+    model: &str,
+    dir_label: &str,
+    for_model: bool,
+) -> (String, bool) {
     if let Some(error) = outcome.spawn_error {
         if error.contains("No such file") || error.contains("not found") {
             return (
@@ -683,9 +688,13 @@ fn format_demo_output(outcome: DemoOutcome, model: &str, dir_label: &str) -> (St
     }
     match outcome.status {
         Some(0) => (
-            format!(
-                "Demo mission finished (model {model}, project {dir_label}). Summarize its final report for the user in French, keeping the 'top du cassé' structure (visited pages OK/KO, anomalies, untested parts). Never repeat any password or secret from it.\n\n{tail}"
-            ),
+            if for_model {
+                format!(
+                    "Demo mission finished (model {model}, project {dir_label}). Summarize its final report for the user in French, keeping the 'top du cassé' structure (visited pages OK/KO, anomalies, untested parts). Never repeat any password or secret from it.\n\n{tail}"
+                )
+            } else {
+                format!("Demo finished (model {model}, project {dir_label}).\n\n{tail}")
+            },
             true,
         ),
         Some(code) => (
@@ -703,11 +712,11 @@ fn format_demo_output(outcome: DemoOutcome, model: &str, dir_label: &str) -> (St
     }
 }
 
-async fn demo_tool(app: Option<&AppHandle>, input: &Value) -> (String, bool) {
-    let request = match validate_demo_request(input) {
-        Ok(request) => request,
-        Err(error) => return (error, false),
-    };
+async fn execute_demo(
+    app: Option<&AppHandle>,
+    request: DemoRequest,
+    for_model: bool,
+) -> (String, bool) {
     if let Some(app) = app {
         emit_demo_mode(app, true);
     }
@@ -719,8 +728,37 @@ async fn demo_tool(app: Option<&AppHandle>, input: &Value) -> (String, bool) {
         emit_demo_mode(app, false);
     }
     match joined {
-        Ok(outcome) => format_demo_output(outcome, &model, &dir_label),
+        Ok(outcome) => format_demo_output(outcome, &model, &dir_label, for_model),
         Err(error) => (format!("demo tool failed to run: {error}"), false),
+    }
+}
+
+async fn demo_tool(app: Option<&AppHandle>, input: &Value) -> (String, bool) {
+    let request = match validate_demo_request(input) {
+        Ok(request) => request,
+        Err(error) => return (error, false),
+    };
+    execute_demo(app, request, true).await
+}
+
+/// Direct demo trigger (chat view panel): same bounded delegation as the
+/// `demo` tool, but no chat model is involved — the report comes back raw.
+pub(crate) async fn demo_run_cli(
+    app: &AppHandle,
+    project_dir: String,
+    mission: String,
+    model: Option<String>,
+) -> Result<String, String> {
+    let mut input = json!({ "project_dir": project_dir, "mission": mission });
+    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+        input["model"] = json!(model);
+    }
+    let request = validate_demo_request(&input)?;
+    let (text, changed) = execute_demo(Some(app), request, false).await;
+    if changed {
+        Ok(text)
+    } else {
+        Err(text)
     }
 }
 

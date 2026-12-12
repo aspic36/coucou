@@ -2,11 +2,15 @@
 
 mod agent_hooks;
 mod agents;
+mod announce;
+mod calendar;
 mod chat;
+mod chat_actions;
 mod claude;
 mod codex_plan;
 mod config_file;
 mod desktop;
+mod facebook;
 mod files;
 mod flow;
 mod github;
@@ -17,6 +21,9 @@ mod integrations;
 mod island;
 mod local_chat;
 mod log;
+mod mail;
+mod memory;
+mod mini_mochis;
 mod net;
 mod notes;
 mod openai_compat;
@@ -26,6 +33,8 @@ mod platform;
 #[cfg(target_os = "linux")]
 mod portal;
 mod recap;
+mod reminders;
+mod screen;
 mod secrets;
 mod session_window;
 mod settings;
@@ -33,8 +42,13 @@ mod shortcuts;
 mod sounds;
 mod speech;
 mod spotify;
+mod system;
+mod tasks;
+mod tools;
 mod tray;
 mod voice;
+mod weather;
+mod whatsapp;
 #[cfg(windows)]
 mod webview_drop;
 
@@ -89,14 +103,18 @@ fn boot(app: AppHandle, shared: State<Shared>) -> BootInfo {
 
 #[tauri::command]
 fn save_settings(app: AppHandle, shared: State<Shared>, settings: Settings) {
-    let (screen_changed, autostart_changed, shortcuts_changed) = {
+    let (screen_changed, scale_changed, autostart_changed, shortcuts_changed) = {
         let mut current = shared.settings.lock().unwrap();
         let screen_changed = current.screen != settings.screen;
+        let scale_changed = (current.island_scale - settings.island_scale).abs() > 1e-3;
         let autostart_changed = current.autostart != settings.autostart;
         let shortcuts_changed = current.shortcuts != settings.shortcuts;
         // Where Mochi sits on the desktop is desktop.rs's to say, not a webview's.
         let mut settings = settings.clone();
         settings.desktop_mochi = current.desktop_mochi.clone();
+        // The island's spot is island.rs's: a drag writes it, not the settings
+        // window. A display picked in Settings re-centres it, so the choice wins.
+        settings.island_pos = if screen_changed { None } else { current.island_pos };
         // Same for the phone link: only its own commands turn it on or off.
         settings.phone_link = current.phone_link;
         settings.phone_chat = current.phone_chat;
@@ -109,7 +127,7 @@ fn save_settings(app: AppHandle, shared: State<Shared>, settings: Settings) {
         settings.phone_relay_url = current.phone_relay_url.clone();
         settings.phone_chat_models = current.phone_chat_models.clone();
         *current = settings;
-        (screen_changed, autostart_changed, shortcuts_changed)
+        (screen_changed, scale_changed, autostart_changed, shortcuts_changed)
     };
     let settings = shared.settings.lock().unwrap().clone();
     if let Err(err) = settings::save(&settings) {
@@ -122,11 +140,12 @@ fn save_settings(app: AppHandle, shared: State<Shared>, settings: Settings) {
             eprintln!("[coucou] autostart: {err}");
         }
     }
-    if screen_changed {
+    if screen_changed || scale_changed {
         let collapsed = shared.gate.collapsed.load(Ordering::Relaxed);
         island::apply_geometry(&app, &settings.screen, collapsed);
     }
     integrations::settings_saved(&app, &settings.active_integrations);
+    mini_mochis::apply(&app, &settings.mini_mochis);
     spotify::sync(&app, &settings.active_integrations);
     if shortcuts_changed {
         shortcuts::apply(&app, &settings.shortcuts);
@@ -184,7 +203,10 @@ fn focus_window(app: AppHandle, focused: bool) {
     let Some(win) = island::window(&app) else { return };
     platform::set_activating(&win, focused);
     if focused {
-        let _ = win.set_focus();
+        match win.set_focus() {
+            Ok(()) => crate::log::line("focus: set_focus ok".to_string()),
+            Err(err) => crate::log::line(format!("focus: set_focus failed: {err}")),
+        }
     }
 }
 
@@ -195,23 +217,37 @@ fn reposition(app: AppHandle, shared: State<Shared>) {
     island::apply_geometry(&app, &pref, collapsed);
 }
 
-/// The panel is laid out in CSS px against the window's own scale. If the webview
-/// reports a different devicePixelRatio (it ends up bigger than the window and gets
-/// cut), correct its zoom so one CSS px is one logical px again.
+/// The panel is laid out in CSS px against the window's own scale and the
+/// user's island size. If the webview reports another devicePixelRatio (it
+/// ends up bigger than the window and gets cut), correct its zoom so one CSS
+/// px is one logical px divided by the island scale.
 #[tauri::command]
 fn fit_zoom(app: AppHandle, dpr: f64) -> bool {
-    let Some(win) = island::window(&app) else { return false };
-    let scale = win.scale_factor().unwrap_or(1.0);
-    static ZOOM: std::sync::Mutex<f64> = std::sync::Mutex::new(1.0);
-    let mut zoom = ZOOM.lock().unwrap();
-    if let Some(new_zoom) = island::calculate_zoom_correction(*zoom, scale, dpr) {
-        *zoom = new_zoom;
-        log::line(format!("webview dpr {dpr} != window scale {scale} — setting zoom {new_zoom:.3}"));
-        let _ = win.set_zoom(new_zoom);
-        true
-    } else {
-        false
-    }
+    island::fit_zoom(&app, dpr)
+}
+
+/// Alt+drag on the island: the window manager moves the window, and Rust
+/// remembers where it was left (island.rs). Tauri reports no button release
+/// through a window-manager move, hence the command.
+#[tauri::command]
+fn start_island_drag(app: AppHandle) {
+    island::start_drag(&app);
+}
+
+#[tauri::command]
+fn begin_island_move(app: AppHandle) {
+    island::begin_move(&app);
+}
+
+#[tauri::command]
+fn begin_island_resize(app: AppHandle) {
+    island::begin_resize(&app);
+}
+
+/// Settings → General → Reset position.
+#[tauri::command]
+fn reset_island_position(app: AppHandle) {
+    island::reset_position(&app);
 }
 
 
@@ -494,6 +530,18 @@ async fn chat_send(
     chat::send(&app, &chat, &settings, query, context).await
 }
 
+/// Direct browser demo, no chat model involved: the same bounded delegation
+/// as the chat `demo` tool, callable from the chat view's demo panel.
+#[tauri::command]
+async fn demo_run(
+    app: AppHandle,
+    project_dir: String,
+    mission: String,
+    model: Option<String>,
+) -> Result<String, String> {
+    crate::tools::demo_run_cli(&app, project_dir, mission, model).await
+}
+
 /// The models a provider offers, for the picker in the chat view. Only asked
 /// once the user picked that provider, and only with its key or address.
 #[tauri::command]
@@ -520,10 +568,122 @@ fn chat_reset(chat: State<Chat>) {
     chat.reset();
 }
 
+/// Continues a conversation picked in the island's history. The island keeps
+/// the text; Rust rebuilds the provider's own format on the next turn.
+#[tauri::command]
+fn chat_restore(chat: State<Chat>, messages: Vec<chat::RestoreTurn>) {
+    chat.restore(&messages);
+}
+
+// ── Today ─────────────────────────────────────────────────────────────────────
+
+/// The next events of the calendar set in Settings (secret ICS address).
+#[tauri::command]
+async fn calendar_upcoming() -> Result<Vec<calendar::Event>, String> {
+    calendar::upcoming(6).await
+}
+
+#[tauri::command]
+fn system_stats() -> system::SystemStats {
+    system::stats()
+}
+
+#[tauri::command]
+fn memory_list() -> Vec<memory::Fact> {
+    memory::all()
+}
+
+#[tauri::command]
+fn memory_add(text: String) -> Result<memory::Fact, String> {
+    memory::remember(&text)
+}
+
+#[tauri::command]
+fn memory_delete(id: u64) -> Result<bool, String> {
+    memory::forget_id(id)
+}
+
+#[tauri::command]
+fn memory_clear() -> Result<(), String> {
+    memory::clear()
+}
+
+#[tauri::command]
+fn tasks_list() -> Vec<tasks::Task> {
+    tasks::all()
+}
+
+#[tauri::command]
+fn tasks_add(text: String) -> Result<tasks::Task, String> {
+    tasks::add(&text)
+}
+
+#[tauri::command]
+fn tasks_set_done(id: u64, done: bool) -> Result<tasks::Task, String> {
+    tasks::set_done(id, done)
+}
+
+#[tauri::command]
+fn tasks_delete(id: u64) -> Result<bool, String> {
+    tasks::delete(id)
+}
+
+#[tauri::command]
+fn tasks_clear_done() -> Result<usize, String> {
+    tasks::clear_done()
+}
+
+#[tauri::command]
+fn reminders_list() -> Vec<reminders::Reminder> {
+    reminders::list()
+}
+
+#[tauri::command]
+fn reminder_cancel(id: u64) -> Result<bool, String> {
+    reminders::cancel(id)
+}
+
+#[tauri::command]
+async fn weather_now() -> Result<weather::Now, String> {
+    weather::current(&settings::load()).await
+}
+
+#[tauri::command]
+async fn weather_search(query: String) -> Result<Vec<weather::Place>, String> {
+    weather::search(&query).await
+}
+
+/// Settings → Today: banners off (Do Not Disturb) or back on.
+#[tauri::command]
+fn set_dnd(on: bool) -> bool {
+    system::set_dnd(on)
+}
+
+/// A finished timer: a desktop notification, and Mochi says it too.
+#[tauri::command]
+fn notify_timer(app: AppHandle, label: String) {
+    #[cfg(target_os = "linux")]
+    announce::notify("Coucou", &label, "appointment-soon");
+    announce::say(&app, announce::Say::text(format!("⏰ {label}")).emote("surprised").sound("finish").reveal());
+}
+
+/// Opens an app by the name the user typed in the command palette. Same
+/// implementation as Mochi's open_app tool: a .desktop entry, never a shell.
+#[tauri::command]
+fn launch_app(name: String) -> bool {
+    voice::open_app(&name).1
+}
+
 /// Copies a dropped file into the inbox and reports its name back.
 #[tauri::command]
 fn ingest_file(path: String) -> Result<DroppedFile, String> {
     files::ingest(&path)
+}
+
+/// Takes a screenshot and copies it into the inbox for the chat's screen context.
+#[tauri::command]
+fn capture_screen() -> Result<DroppedFile, String> {
+    screen::capture_to_inbox()
 }
 
 /// The island may only ask whether a key exists — never read it.
@@ -543,6 +703,9 @@ fn secret_set(app: AppHandle, key: String, value: String) -> Result<(), String> 
     if key == claude::KEY {
         voice::sync(&app);
     }
+    if key == mail::ADDRESS_KEY || key == mail::PASSWORD_KEY {
+        mail::credentials_changed(&app);
+    }
     if let Some(before) = before {
         if secrets::get(&key) != before {
             integrations::github_token_changed(&app);
@@ -557,6 +720,9 @@ fn secret_clear(app: AppHandle, key: String) -> Result<(), String> {
     secrets::clear(&key)?;
     if key == claude::KEY {
         voice::sync(&app);
+    }
+    if key == mail::ADDRESS_KEY || key == mail::PASSWORD_KEY {
+        mail::credentials_changed(&app);
     }
     if had {
         integrations::github_token_changed(&app);
@@ -738,6 +904,10 @@ pub fn run() {
             focus_window,
             reposition,
             fit_zoom,
+            start_island_drag,
+            begin_island_move,
+            begin_island_resize,
+            reset_island_position,
             list_monitors,
             open_url,
             open_in_vscode,
@@ -761,16 +931,54 @@ pub fn run() {
             approval_decline,
             log_line,
             chat_send,
+            demo_run,
             chat_models,
             local_connect,
             local_set_key,
             chat_reset,
+            chat_restore,
+            chat_actions::chat_action_pending,
+            chat_actions::chat_action_cancel,
+            chat_actions::chat_action_confirm,
+            calendar_upcoming,
+            system_stats,
+            memory_list,
+            memory_add,
+            memory_delete,
+            memory_clear,
+            tasks_list,
+            tasks_add,
+            tasks_set_done,
+            tasks_delete,
+            tasks_clear_done,
+            reminders_list,
+            reminder_cancel,
+            weather_now,
+            weather_search,
+            set_dnd,
+            notify_timer,
+            launch_app,
             ingest_file,
+            capture_screen,
             secret_present,
             secret_set,
             secret_clear,
             refresh_integration,
             github_refresh,
+            tools::whatsapp_card,
+            facebook::facebook_card,
+            facebook::facebook_status,
+            facebook::facebook_login,
+            facebook::facebook_reply,
+            mail::mail_card,
+            mail::mail_preview,
+            mail::mail_mark_read,
+            mail::mail_reply_open,
+            mail::mail_reply_context,
+            mail::mail_reply_send,
+            mail::mail_reply_close,
+            tools::whatsapp_reply,
+            tools::whatsapp_contacts,
             open_n8n,
             open_settings_window,
             set_paused,
@@ -820,6 +1028,8 @@ pub fn run() {
             desktop::desktop_mochi_fly_out,
             desktop::desktop_mochi_fly_home,
             desktop::desktop_mochi_set_asleep,
+            mini_mochis::mini_mochis_config,
+            mini_mochis::mini_mochis_bodies,
             sounds::custom_sounds,
             sounds::custom_sound,
             sounds::reveal_sounds_folder,
@@ -869,18 +1079,30 @@ pub fn run() {
             tray::build(&handle)?;
             // Before the island: see create_settings_window.
             create_settings_window(&handle);
+            mail::setup(&handle);
+            memory::setup();
+            tasks::setup();
+            reminders::setup(&handle);
+            calendar::setup(&handle);
             // Same rule for Mochi's desktop window and the dictation pill.
             desktop::setup(&handle);
+            mini_mochis::setup(&handle);
             flow::setup(&handle);
             notes::setup(&handle);
+            announce::spawn(handle.clone());
+            whatsapp::spawn(handle.clone());
 
             if let Some(win) = island::window(&handle) {
                 // Where Tauri takes the drop itself (Linux), its paths are the
-                // ones ingest_file may copy (files.rs).
-                win.on_window_event(|event| {
-                    if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                // ones ingest_file may copy (files.rs). A move is remembered
+                // only when it follows an Alt+drag started in the island.
+                let mover = handle.clone();
+                win.on_window_event(move |event| match event {
+                    tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                         files::allow_dropped(paths.iter().map(|p| p.to_string_lossy().to_string()));
                     }
+                    tauri::WindowEvent::Moved(_) => island::note_moved(&mover),
+                    _ => {}
                 });
                 platform::make_non_activating(&win);
                 #[cfg(windows)]

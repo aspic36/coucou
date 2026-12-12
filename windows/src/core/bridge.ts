@@ -5,7 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import type { Settings } from "./state";
+import type { ChatAction, Settings } from "./state";
 import type { RecapHistory, RecapPrefs } from "../recap/summary";
 import type { SpotifyState } from "./spotify";
 
@@ -178,6 +178,74 @@ export interface PhoneAnswersStatus {
   enabled: boolean;
 }
 
+/** One entry of the calendar set in Settings, already in local milliseconds. */
+export interface CalendarEvent {
+  id: string;
+  summary: string;
+  location: string;
+  start: number;
+  end: number;
+  allDay: boolean;
+}
+
+/** One fact Mochi keeps across conversations (memory.rs). */
+export interface MemoryFact {
+  id: number;
+  text: string;
+  created: number;
+  updated: number;
+}
+
+/** One task of the user's list (tasks.rs). */
+export interface UserTask {
+  id: number;
+  text: string;
+  done: boolean;
+  created: number;
+  doneAt: number | null;
+}
+
+/** One reminder that survives a restart (reminders.rs). */
+export interface ReminderItem {
+  id: number;
+  text: string;
+  due: number;
+  created: number;
+}
+
+/** Open-Meteo, for the city saved in Settings (weather.rs). */
+export interface WeatherNow {
+  city: string;
+  temperature: number;
+  apparent: number;
+  code: number;
+  icon: string;
+  label: string;
+  high: number;
+  low: number;
+  rain: number;
+  updated: number;
+}
+
+export interface WeatherPlace {
+  name: string;
+  country: string;
+  admin1: string;
+  latitude: number;
+  longitude: number;
+}
+
+export interface SystemStats {
+  cpu: number;
+  memUsed: number;
+  memTotal: number;
+  battery: number | null;
+  charging: boolean;
+  network: string;
+  networkKind: "wifi" | "ethernet" | "other" | "";
+  dnd: boolean;
+}
+
 export const Bridge = {
   boot: () => call<BootInfo>("boot"),
   /** The system's languages as the webview sees them, for Rust's own texts (i18n.rs). */
@@ -200,6 +268,15 @@ export const Bridge = {
 
   reposition: () => call<void>("reposition"),
   fitZoom: (dpr: number) => call<boolean>("fit_zoom", { dpr }),
+
+  /** Alt+drag: let the window manager move the island window. */
+  startIslandDrag: () => call<void>("start_island_drag"),
+
+  beginIslandMove: () => call<void>("begin_island_move"),
+  beginIslandResize: () => call<void>("begin_island_resize"),
+
+  /** Settings → General → Reset position: back to the display's top edge. */
+  resetIslandPosition: () => call<void>("reset_island_position"),
 
   /** Displays the island can be pinned to: `key` is what `settings.screen` stores. */
   listMonitors: () => call<{ key: string; label: string }[]>("list_monitors"),
@@ -331,6 +408,38 @@ export const Bridge = {
   chatSend: (query: string, context: ChatContext | null) =>
     callOrThrow<{ text: string }>("chat_send", { query, context }),
   chatReset: () => call<void>("chat_reset"),
+  /** Direct browser demo, no chat model involved. Resolves with the agent's report. */
+  demoRun: (projectDir: string, mission: string, model?: string) =>
+    callOrThrow<string>("demo_run", { projectDir, mission, model }),
+  /** Picks a saved conversation back up: Rust keeps its turns for the next one. */
+  chatRestore: (messages: { role: string; content: string }[]) =>
+    call<void>("chat_restore", { messages }),
+  /** The action waiting for a click, if the page was reloaded after it was prepared. */
+  chatActionPending: () => call<ChatAction | null>("chat_action_pending"),
+  /** Sends the prepared WhatsApp or Mail message. Only ever from a click. */
+  chatActionConfirm: (id: string) => callOrThrow<string>("chat_action_confirm", { id }),
+  chatActionCancel: (id: string) => callOrThrow<void>("chat_action_cancel", { id }),
+  /** The next events of the calendar set in Settings (secret ICS address). */
+  calendarUpcoming: () => call<CalendarEvent[]>("calendar_upcoming"),
+  memoryList: () => call<MemoryFact[]>("memory_list"),
+  memoryAdd: (text: string) => call<MemoryFact>("memory_add", { text }),
+  memoryDelete: (id: number) => call<boolean>("memory_delete", { id }),
+  memoryClear: () => call<void>("memory_clear"),
+  tasksList: () => call<UserTask[]>("tasks_list"),
+  tasksAdd: (text: string) => call<UserTask>("tasks_add", { text }),
+  tasksSetDone: (id: number, done: boolean) => call<UserTask>("tasks_set_done", { id, done }),
+  tasksDelete: (id: number) => call<boolean>("tasks_delete", { id }),
+  tasksClearDone: () => call<number>("tasks_clear_done"),
+  remindersList: () => call<ReminderItem[]>("reminders_list"),
+  reminderCancel: (id: number) => call<boolean>("reminder_cancel", { id }),
+  weatherNow: () => call<WeatherNow>("weather_now"),
+  weatherSearch: (query: string) => call<WeatherPlace[]>("weather_search", { query }),
+  systemStats: () => call<SystemStats>("system_stats"),
+  setDnd: (on: boolean) => call<boolean>("set_dnd", { on }),
+  /** A finished timer: desktop notification and Mochi's bubble. */
+  notifyTimer: (label: string) => call<void>("notify_timer", { label }),
+  /** Command palette: opens an app by name, as Mochi's open_app tool does. */
+  launchApp: (name: string) => call<boolean>("launch_app", { name }),
   /**
    * The models a provider offers, for the picker in the chat view. Rust asks
    * the provider only when it has a key (or a server address).
@@ -344,6 +453,8 @@ export const Bridge = {
     callOrThrow<LocalServer>("local_connect", { provider, url }),
   /** Copies a dropped file into the inbox. */
   ingestFile: (path: string) => callOrThrow<DroppedFile>("ingest_file", { path }),
+  /** Takes a screenshot and copies it into the inbox for a screen question. */
+  captureScreen: () => callOrThrow<DroppedFile>("capture_screen"),
   /** Only ever tells you whether a key exists — never its value. */
   secretPresent: (key: string) => call<boolean>("secret_present", { key }),
   secretSet: (key: string, value: string) => callOrThrow<void>("secret_set", { key, value }),
@@ -353,6 +464,33 @@ export const Bridge = {
   refreshIntegration: (id: string) => call<void>("refresh_integration", { id }),
   /** The GitHub card is on screen: refetch that part if it is stale. */
   githubRefresh: (section: "pulse" | "activity") => call<void>("github_refresh", { section }),
+  /** The WhatsApp card: the unread list, without marking it seen. */
+  whatsappCard: () => call<WhatsAppWaiting>("whatsapp_card"),
+  /** Reply from the WhatsApp card; the bridge answers with the fresh unread list. */
+  whatsappReply: (chat: string, text: string) => call<WhatsAppWaiting>("whatsapp_reply", { chat, text }),
+  /** Address-book search for the card's "new message" composer. */
+  whatsappContacts: (query: string) => call<WhatsAppContacts>("whatsapp_contacts", { query }),
+  /** The Facebook card: recent Messenger conversations, without marking them read. */
+  facebookCard: () => call<FacebookWaiting>("facebook_card"),
+  /** Reply from the Facebook card; the bridge returns the fresh conversation list. */
+  facebookReply: (thread: string, text: string) => call<FacebookWaiting>("facebook_reply", { thread, text }),
+  /** Opens a visible LibreWolf window for the Facebook login. */
+  facebookLogin: () => callOrThrow<FacebookStatus>("facebook_login"),
+  facebookStatus: () => call<FacebookStatus>("facebook_status"),
+  /** The Mail card: the last inbox poll, from memory (no network). */
+  mailCard: () => call<MailInbox>("mail_card"),
+  /** Opens one message in the card, without marking it read. */
+  mailPreview: (uid: number) => callOrThrow<MailPreview>("mail_preview", { uid }),
+  /** The user clicked "Mark as read"; Gmail is told, and the card is returned. */
+  mailMarkRead: (uid: number) => callOrThrow<MailInbox>("mail_mark_read", { uid }),
+  /** Opens the separate reply window for this message. Nothing is sent yet. */
+  mailReplyOpen: (uid: number) => callOrThrow<void>("mail_reply_open", { uid }),
+  /** What the reply window needs: the sender and the Re: subject. */
+  mailReplyContext: () => call<MailDraft | null>("mail_reply_context"),
+  /** Only ever called by the reply window's Send button. */
+  mailReplySend: (subject: string, body: string) =>
+    callOrThrow<void>("mail_reply_send", { subject, body }),
+  mailReplyClose: () => call<void>("mail_reply_close"),
   /** Opens the configured n8n instance in the browser. */
   openN8n: () => call<void>("open_n8n"),
 
@@ -399,6 +537,11 @@ export const Bridge = {
   /** Asleep, the cursor poll stops. */
   desktopSetAsleep: (asleep: boolean) => call<void>("desktop_mochi_set_asleep", { asleep }),
 
+  // ── Mini-Mochis on the desktop (src-tauri/src/mini_mochis.rs) ─────────────
+  miniMochisConfig: () => call<MiniMochisConfig>("mini_mochis_config"),
+  /** The clickable bodies; empty makes the whole overlay click-through again. */
+  miniMochisBodies: (bodies: MiniBody[]) => call<void>("mini_mochis_bodies", { bodies }),
+
   // ── Spotify (src-tauri/src/spotify.rs) ────────────────────────────────────
   /** Reads the player again (the card came on screen) and reports it. */
   spotifyRefresh: () => call<SpotifyState | null>("spotify_refresh"),
@@ -439,6 +582,21 @@ export interface DesktopInfo {
   onDesktop: boolean;
 }
 
+/** The five little Mochis on the desktop (src-tauri/src/mini_mochis.rs). */
+export interface MiniMochisConfig {
+  enabled: boolean;
+  /** 0.6–1.4. */
+  size: number;
+  mode: DesktopMode;
+}
+
+/** A clickable body, in overlay-window CSS pixels. */
+export interface MiniBody {
+  x: number;
+  y: number;
+  r: number;
+}
+
 /** An event for one window only (island ⇄ desktop Mochi). Never throws. */
 export async function emitToWindow(label: string, event: string, payload?: unknown) {
   if (!IS_TAURI) return;
@@ -456,9 +614,114 @@ export interface IntegrationUpdate {
   event: { success: boolean; label: string; detail: string | null } | null;
 }
 
+/** One message waiting in the WhatsApp bridge (src-tauri/src/tools.rs). */
+export interface WhatsAppMessage {
+  id: string;
+  /** The chat JID: the reply target (two groups can share a name). */
+  jid: string;
+  /** What to show: the name saved on the phone, or the group subject. */
+  chat: string;
+  phone: string | null;
+  /** text, audio, video, image, sticker, document, location, contact. */
+  kind: string;
+  seconds: number | null;
+  text: string;
+  /** Milliseconds since the epoch, as the bridge stamped it. */
+  ts: number;
+  group: boolean;
+  /** Who wrote in the group, when the chat is a group. */
+  from?: string | null;
+  /** Profile picture as a data URL, when the bridge has it cached. */
+  img: string | null;
+  /** What the local speech model heard in a voice note (src-tauri/src/whatsapp.rs). */
+  transcript: string | null;
+}
+
+/** One entry of the phone's address book, for the card composer. */
+export interface WhatsAppContact {
+  jid: string;
+  name: string;
+  phone: string | null;
+  group: boolean;
+  img: string | null;
+}
+
+export interface WhatsAppContacts {
+  contacts: WhatsAppContact[];
+}
+
+/** One Gmail message in the Mail card (src-tauri/src/mail.rs). */
+export interface MailMessage {
+  uid: number;
+  from: string;
+  fromName: string;
+  subject: string;
+  /** Milliseconds since the epoch, from the Date header. */
+  date: number;
+  seen: boolean;
+}
+
+/** What the Mail card reads: the inbox as of the last poll. */
+export interface MailInbox {
+  configured: boolean;
+  loaded: boolean;
+  unread: number;
+  messages: MailMessage[];
+}
+
+/** The start of one message's text; reading it does not mark it read. */
+export interface MailPreview {
+  body: string;
+  seen: boolean;
+}
+
+/** The reply window's fixed recipient and prefilled subject. */
+export interface MailDraft {
+  to: string;
+  subject: string;
+}
+
+/** What the WhatsApp card reads: the unread list, still unread (GET /unread). */
+export interface WhatsAppWaiting {
+  unread: number;
+  messages: WhatsAppMessage[];
+}
+
+/** One conversation in the Facebook card (src-tauri/src/facebook.rs). */
+export interface FacebookThread {
+  id: string;
+  chat: string;
+  text: string;
+  ts: number;
+  unread: boolean;
+  img: string | null;
+  /** The Messenger URL, used to reply without relying on the id alone. */
+  url: string;
+  group: boolean;
+}
+
+/** What the Facebook card reads: recent conversations and their unread flags. */
+export interface FacebookWaiting {
+  unread: number;
+  messages: FacebookThread[];
+  status: string;
+  loaded?: boolean;
+  loginRequired?: boolean;
+}
+
+export interface FacebookStatus {
+  ok: boolean;
+  status: string;
+  connected: boolean;
+  loginRequired: boolean;
+  unread: number;
+  error: string | null;
+}
+
 export type ChatContext =
   | { kind: "file"; name: string; path: string }
-  | { kind: "window"; appName: string; title: string; url?: string };
+  | { kind: "window"; appName: string; title: string; url?: string }
+  | { kind: "screen"; name: string; path: string };
 
 export interface ModelInfo {
   id: string;
