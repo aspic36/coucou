@@ -309,10 +309,34 @@ function watchBrowser(child) {
   });
 }
 
+// The systemd user manager does not always carry DISPLAY/WAYLAND_DISPLAY
+// (they can vanish across sessions), which would leave Firefox unable to
+// open its window ("no DISPLAY environment variable specified"). Derive
+// them from the live sockets when they are missing.
+function ensureDisplayEnv() {
+  if (!process.env.DISPLAY) {
+    try {
+      const entries = fs.readdirSync("/tmp/.X11-unix");
+      const x = entries.find((e) => /^X\d+$/.test(e));
+      if (x) process.env.DISPLAY = ":" + x.slice(1);
+    } catch {}
+  }
+  if (!process.env.WAYLAND_DISPLAY) {
+    try {
+      const dir = `/run/user/${typeof process.getuid === "function" ? process.getuid() : ""}`;
+      const entries = fs.readdirSync(dir);
+      const locks = new Set(entries.filter((e) => e.endsWith("-lock")).map((e) => e.slice(0, -5)));
+      const wl = entries.find((e) => /^wayland-\d+$/.test(e) && !locks.has(e));
+      if (wl) process.env.WAYLAND_DISPLAY = wl;
+    } catch {}
+  }
+}
+
 async function launch() {
   await stopBrowser();
   stopping = false;
   lastError = null;
+  ensureDisplayEnv();
   await ensureProfile();
   const args = [
     "--no-remote",
